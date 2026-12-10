@@ -13,6 +13,10 @@ After `up` an app's tile is brought on screen by its own review tool (apps/weath
 tools/dev.py does that as its first review step. The emulator outlives this command and the shell; its log is
 work/run-headless.log. Emulator only: the options of emulator/run.sh code the virtual head unit.
 
+One car on nbte.online: the guest's /var/opt is a RAM disk, so App Installer would make a new box id (a new car on
+the site) on every boot. `up` puts the saved id back (work/emu-deck-cloud.txt, kept out of git: it holds the
+pairing key) and `down` / `restart` save the guest's one there; the first id App Installer makes is kept for good.
+
 Memory: the guest has 2 GB, of which 512 MB is the emulator's shared frame memory (/dev/shmem/i). After hours of
 reviews and HMI restarts free memory runs low and HmiMain3D ends with IntentionalResetDueTo_OutOfMemory; `restart`
 brings it back.
@@ -35,6 +39,8 @@ BOOTED_LINE = "MOST pushed comm=OK"     # the head unit's MOST is up: the HMI st
 HMI_PROCESS = "HmiMain3D"
 APP_UDP_PORT = "50020"
 LOW_MEMORY_MB = 300                     # below this the next screens may reset the HMI
+DECK_IDS_GUEST = "/var/opt/nbtdeck/cloud.txt"     # App Installer's box id + key (deck.c cloud_ids)
+DECK_IDS_HOST = os.path.join(WORK, "emu-deck-cloud.txt")
 MY_VEHICLE_TILE = 4                     # main-menu tile whose list gets an entry per plugin app
 
 sys.path[:0] = [os.path.join(ROOT, "sdk"), os.path.join(ROOT, "vendor")]  # monorepo / exported repo
@@ -76,6 +82,7 @@ def status():
     if not guest_answers():
         return "emulator: running, guest does not answer (or the HMI is not running)"
     memory = guest_memory()
+    save_deck_ids()
     line = "emulator: running, guest answers"
     if memory:
         line += ", free memory %d of %d MB" % memory
@@ -117,6 +124,39 @@ def wait_for_plugins(deadline):
     return seen
 
 
+def guest_shell(command, stdin=None):
+    """Runs one command in the guest; (exit code, stdout bytes)."""
+    try:
+        done = subprocess.run(["sh", os.path.join(WORK, "emu-ssh.sh"), command], input=stdin, capture_output=True,
+                              timeout=30)
+    except subprocess.TimeoutExpired:
+        return 1, b""
+    return done.returncode, done.stdout
+
+
+def save_deck_ids():
+    """Keeps App Installer's box id from the guest on the host, once: the first one made stays the emulator's car."""
+    if os.path.exists(DECK_IDS_HOST) or not running():
+        return
+    code, text = guest_shell("cat " + DECK_IDS_GUEST)
+    if code == 0 and b"box=" in text and b"key=" in text:
+        fd = os.open(DECK_IDS_HOST, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(text)
+        print("emulator: App Installer's box id saved in %s" % DECK_IDS_HOST)
+
+
+def restore_deck_ids():
+    """Puts the saved box id back before App Installer starts, so the site sees the same car after every boot."""
+    if not os.path.exists(DECK_IDS_HOST):
+        return
+    with open(DECK_IDS_HOST, "rb") as f:
+        text = f.read()
+    folder = os.path.dirname(DECK_IDS_GUEST)
+    code, _ = guest_shell("mkdir -p %s && cat > %s && chmod 600 %s" % (folder, DECK_IDS_GUEST, DECK_IDS_GUEST), text)
+    print("emulator: App Installer's box id %s" % ("restored" if code == 0 else "NOT restored (guest refused)"))
+
+
 def booted():
     with open(LOG, errors="replace") as log:
         return BOOTED_LINE in log.read()
@@ -142,11 +182,16 @@ def up(language):
         wait_for("the guest's SSH", open_guest, deadline)
     subprocess.run([sys.executable, HOSTFWD, "add", "udp",
                     APP_UDP_PORT, "--guest-port", APP_UDP_PORT], capture_output=True)
+    if os.path.exists(DECK_IDS_HOST):
+        restore_deck_ids()
+    else:
+        save_deck_ids()                                                     # adopted guest that already has one
     entries = wait_for_plugins(deadline)
     print("emulator: ready in %d s, %d entries in My Vehicle" % (time.time() - started, entries))
 
 
 def down():
+    save_deck_ids()
     subprocess.run(["sh", os.path.join(WORK, "stop-emu.sh")], capture_output=True)
     print("emulator: stopped")
 
