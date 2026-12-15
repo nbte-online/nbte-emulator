@@ -8,6 +8,10 @@
   tools/emu.py restart [--language NAME]
   tools/emu.py status                 running or not, whether the guest answers, and its free memory (a warning
                                       below LOW_MEMORY_MB: the HMI resets itself when it runs out, see below)
+  tools/emu.py shot hud|cluster [FILE.png]
+                                      a frame of the 6WB's own HUD (480x240) or cluster (1280x480): the real 6WB
+                                      firmware draws what our apps send it (HUDTerminal), so HudTach and PlayNav
+                                      can be checked as on the car; default file work/shot-<display>.png
 
 After `up` an app's tile is brought on screen by its own review tool (apps/weather/tools/tile_review.py bring);
 tools/dev.py does that as its first review step. The emulator outlives this command and the shell; its log is
@@ -16,6 +20,9 @@ work/run-headless.log. Emulator only: the options of emulator/run.sh code the vi
 One car on nbte.online: the guest's /var/opt is a RAM disk, so App Installer would make a new box id (a new car on
 the site) on every boot. `up` puts the saved id back (work/emu-deck-cloud.txt, kept out of git: it holds the
 pairing key) and `down` / `restart` save the guest's one there; the first id App Installer makes is kept for good.
+Paired devices (the site's pairing with this car) go the same way: work/emu-deck-clients.txt, refreshed by
+`status` / `up` / `down`, put back only into a guest that has none. Deck's home-tile choice too
+(work/emu-deck-tile.txt); Deck reads it only when the HMI starts, so putting it back restarts the HMI once.
 
 Memory: the guest has 2 GB, of which 512 MB is the emulator's shared frame memory (/dev/shmem/i). After hours of
 reviews and HMI restarts free memory runs low and HmiMain3D ends with IntentionalResetDueTo_OutOfMemory; `restart`
@@ -41,6 +48,11 @@ APP_UDP_PORT = "50020"
 LOW_MEMORY_MB = 300                     # below this the next screens may reset the HMI
 DECK_IDS_GUEST = "/var/opt/nbtdeck/cloud.txt"     # App Installer's box id + key (deck.c cloud_ids)
 DECK_IDS_HOST = os.path.join(WORK, "emu-deck-cloud.txt")
+DECK_CLIENTS_GUEST = "/var/opt/nbtdeck/clients.txt"  # paired devices, the site among them (deck.c clients_save)
+DECK_CLIENTS_HOST = os.path.join(WORK, "emu-deck-clients.txt")
+DECK_TILE_GUEST = "/var/opt/nbtdeck/widget-tile.txt"  # Deck's home-tile choice (deck_app.cpp kTilePath)
+DECK_TILE_HOST = os.path.join(WORK, "emu-deck-tile.txt")
+HMI_RESTART_S = 60                      # the HMI draws its main menu again about this long after a restart
 MY_VEHICLE_TILE = 4                     # main-menu tile whose list gets an entry per plugin app
 
 sys.path[:0] = [os.path.join(ROOT, "sdk"), os.path.join(ROOT, "vendor")]  # monorepo / exported repo
@@ -83,6 +95,7 @@ def status():
         return "emulator: running, guest does not answer (or the HMI is not running)"
     memory = guest_memory()
     save_deck_ids()
+    save_deck_clients()
     line = "emulator: running, guest answers"
     if memory:
         line += ", free memory %d of %d MB" % memory
@@ -146,6 +159,45 @@ def save_deck_ids():
         print("emulator: App Installer's box id saved in %s" % DECK_IDS_HOST)
 
 
+def save_guest_file(guest_path, host_path):
+    """Copies a guest RAM-disk file to the host each time it has content: a full restart empties the RAM disk."""
+    if not running():
+        return
+    code, text = guest_shell("cat " + guest_path)
+    if code == 0 and text.strip():
+        fd = os.open(host_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(text)
+
+
+def restore_guest_file(guest_path, host_path):
+    """Puts a saved file back when the guest has none (a fresh boot), never over the guest's own one.
+    None: nothing saved; True: put back; False: the guest had it already (or refused)."""
+    if not os.path.exists(host_path):
+        return None
+    with open(host_path, "rb") as f:
+        text = f.read()
+    code, _ = guest_shell("test -s {0} && exit 3; mkdir -p {1} && cat > {0} && chmod 600 {0}".format(
+        guest_path, os.path.dirname(guest_path)), text)
+    return code == 0
+
+
+def save_deck_clients():
+    """App Installer's paired devices (the site among them) and Deck's home-tile choice, to the host."""
+    save_guest_file(DECK_CLIENTS_GUEST, DECK_CLIENTS_HOST)
+    save_guest_file(DECK_TILE_GUEST, DECK_TILE_HOST)
+
+
+def restore_deck_clients():
+    """Puts paired devices and the tile choice back; the tile needs an HMI restart, Deck reads it at start."""
+    if restore_guest_file(DECK_CLIENTS_GUEST, DECK_CLIENTS_HOST) is not None:
+        print("emulator: paired devices (the site) kept")
+    if restore_guest_file(DECK_TILE_GUEST, DECK_TILE_HOST):
+        guest_shell("sh " + DECK_RESTART_GUEST + " >/dev/null 2>&1")
+        print("emulator: Deck's home tile put back, HMI restarted")
+        time.sleep(HMI_RESTART_S)
+
+
 def restore_deck_ids():
     """Puts the saved box id back before App Installer starts, so the site sees the same car after every boot."""
     if not os.path.exists(DECK_IDS_HOST):
@@ -153,8 +205,32 @@ def restore_deck_ids():
     with open(DECK_IDS_HOST, "rb") as f:
         text = f.read()
     folder = os.path.dirname(DECK_IDS_GUEST)
-    code, _ = guest_shell("mkdir -p %s && cat > %s && chmod 600 %s" % (folder, DECK_IDS_GUEST, DECK_IDS_GUEST), text)
+    code, now = guest_shell("cat " + DECK_IDS_GUEST)
+    if code == 0 and now == text:
+        print("emulator: App Installer's box id kept")
+        return
+    # a running daemon keeps the id it read at start (and would write it back): it restarts with the saved one
+    code, _ = guest_shell("mkdir -p %s && cat > %s && chmod 600 %s && slay -f deck-qnx 2>/dev/null; true"
+                          % (folder, DECK_IDS_GUEST, DECK_IDS_GUEST), text)
     print("emulator: App Installer's box id %s" % ("restored" if code == 0 else "NOT restored (guest refused)"))
+
+
+# The site's "Restart the head unit" (App Installer runs OnOffDSICommander appreset) does nothing here, and a full
+# `restart` empties the guest's RAM disks (installs that are not ours are gone). App Installer runs this instead
+# when it finds it: the HMI alone restarts, so new plugins (ours, NBT Manager's) load and nothing is lost.
+DECK_RESTART_GUEST = "/var/opt/nbtdeck/restart.sh"
+DECK_RESTART = (b"test -f /var/opt/hstest/hmi.sh || { mkdir -p /var/opt/hstest && "
+                b"{ grep '^export ' /proc/boot/finish-root.sh; echo \"trap '' HUP\"; "
+                b"grep 'exec /opt/hmi/ID5/bin/HmiMain3D' /proc/boot/finish-root.sh; } > /var/opt/hstest/hmi.sh; }\n"
+                b"sed -e 's#>/dev/ser1#>/dev/shmem/hmi.log#' /var/opt/hstest/hmi.sh > /dev/shmem/hmi-dev.sh\n"
+                b"slay -f HmiMain3D 2>/dev/null; sleep 2\n"
+                b"sh /dev/shmem/hmi-dev.sh </dev/null >/dev/null 2>&1 &\n")
+
+
+def put_deck_restart():
+    code, _ = guest_shell("mkdir -p %s && cat > %s" % (os.path.dirname(DECK_RESTART_GUEST), DECK_RESTART_GUEST),
+                          DECK_RESTART)
+    print("emulator: site restart = HMI restart%s" % ("" if code == 0 else " NOT set (guest refused)"))
 
 
 def booted():
@@ -186,14 +262,24 @@ def up(language):
         restore_deck_ids()
     else:
         save_deck_ids()                                                     # adopted guest that already has one
+    put_deck_restart()
+    restore_deck_clients()
+    save_deck_clients()
     entries = wait_for_plugins(deadline)
     print("emulator: ready in %d s, %d entries in My Vehicle" % (time.time() - started, entries))
 
 
 def down():
     save_deck_ids()
+    save_deck_clients()
     subprocess.run(["sh", os.path.join(WORK, "stop-emu.sh")], capture_output=True)
     print("emulator: stopped")
+
+
+def shot(display, path):
+    """a frame the 6WB firmware itself draws (nbte.emu.frames.screendump), default work/shot-<display>.png"""
+    from nbte.emu import frames
+    print(frames.screendump(display, path or os.path.join(WORK, f"shot-{display}.png")))
 
 
 def main(argv):
@@ -211,6 +297,8 @@ def main(argv):
         up(language)
     elif argv == ["status"]:
         print(status())
+    elif len(argv) in (2, 3) and argv[0] == "shot" and argv[1] in ("hud", "cluster"):
+        shot(argv[1], argv[2] if len(argv) == 3 else None)
     else:
         sys.exit(__doc__)
 
